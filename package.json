@@ -1,0 +1,46 @@
+{
+  "name": "douyin-compass-tool",
+  "version": "1.0.0",
+  "private": true,
+  "main": "desktop/main.cjs",
+  "description": "抖音电商罗盘商品榜单采集与团队选品登记系统",
+  "scripts": {
+    "install:all": "npm install --prefix backend && npm install --prefix frontend",
+    "dev:backend": "npm run dev --prefix backend",
+    "dev:frontend": "npm run dev --prefix frontend",
+    "build": "npm run build --prefix frontend && npm run build --prefix backend",
+    "start": "npm run start --prefix backend",
+    "desktop:pack": "npm run build && node desktop/pack.cjs",
+    "desktop:test": "node desktop/smoke.cjs",
+    "db:init-wpc": "npm run sync:wpc --prefix backend -- --provision",
+    "db:sync-to-wpc": "npm run sync:wpc --prefix backend"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.douyincompass.selectiontool",
+    "productName": "罗盘选品工具",
+    "executableName": "DouyinCompass",
+    "directories": { "output": "release" },
+    "artifactName": "DouyinCompass-Setup-${version}-${arch}.${ext}",
+    "npmRebuild": false,
+    "files": ["desktop/main.cjs"],
+    "extraResources": [
+      { "from": "frontend/dist", "to": "frontend/dist" }
+    ],
+    "win": { "signAndEditExecutable": false },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": false,
+      "createStartMenuShortcut": true,
+      "shortcutName": "罗盘选品工具",
+      "runAfterFinish": false,
+      "deleteAppDataOnUninstall": false,
+      "installerLanguages": ["zh_CN", "en_US"]
+    }
+  }
+}

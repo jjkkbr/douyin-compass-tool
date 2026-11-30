@@ -1,0 +1,40 @@
+{
+  "name": "douyin-compass-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "build": "tsc",
+    "test:e2e": "tsx src/scripts/verifyAll.ts",
+    "test:wpc-sync": "npm run build && node --test dist/scripts/verifyWpcSync.js",
+    "sync:wpc": "tsx src/scripts/syncLocalToRemote.ts"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.2.17",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "exceljs": "^4.4.0",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "node-cron": "^3.0.3",
+    "pg": "^8.13.3",
+    "playwright": "^1.50.0",
+    "sharp": "^0.33.5",
+    "ssh2": "^1.16.0"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/jsonwebtoken": "^9.0.9",
+    "@types/node": "^22.13.4",
+    "@types/node-cron": "^3.0.11",
+    "@types/pg": "^8.11.11",
+    "@types/ssh2": "^1.15.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}

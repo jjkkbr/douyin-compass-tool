@@ -1,0 +1,14 @@
+node_modules/
+dist/
+data/
+.desktop-build/
+release/
+.env
+.env.*
+!.env.example
+prompt.txt
+*.pem
+*.key
+*.exe
+*.log
+.DS_Store
