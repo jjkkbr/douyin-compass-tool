@@ -99,12 +99,14 @@
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item command="refresh">刷新系统状态</el-dropdown-item>
+                <el-dropdown-item command="password">修改我的密码</el-dropdown-item>
                 <el-dropdown-item divided command="logout">退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
         </div>
       </div>
+      <div v-if="collectorQueueText" class="collector-queue" role="status">{{ collectorQueueText }}</div>
     </el-header>
 
     <el-main class="main-body">
@@ -113,6 +115,22 @@
         @open-compass-login="openLoginModal"
       />
     </el-main>
+
+    <el-dialog v-model="passwordDialog" title="修改我的密码" width="min(420px, 92vw)" @closed="resetPasswordForm">
+      <el-form label-position="top" @submit.prevent="changeMyPassword">
+        <el-form-item label="原密码">
+          <el-input v-model="passwordForm.currentPassword" type="password" show-password autocomplete="current-password" />
+        </el-form-item>
+        <el-form-item label="新密码">
+          <el-input v-model="passwordForm.newPassword" type="password" show-password autocomplete="new-password" placeholder="8 至 128 位" />
+        </el-form-item>
+        <el-form-item label="确认新密码">
+          <el-input v-model="passwordForm.confirm" type="password" show-password autocomplete="new-password" />
+        </el-form-item>
+        <el-button @click="passwordDialog = false">取消</el-button>
+        <el-button type="primary" native-type="submit" :loading="changingPassword">保存密码</el-button>
+      </el-form>
+    </el-dialog>
 
     <!-- 抖店罗盘可视化扫码 / 窗口唤醒 / Cookie 同步弹窗 -->
     <el-dialog
@@ -137,7 +155,7 @@
             前置弹出受控浏览器窗口
           </el-button>
           <el-button
-            v-if="overview.collector.loggedIn"
+            v-if="overview.collector.loggedIn && isDatabaseAdmin"
             size="small"
             type="danger"
             plain
@@ -289,13 +307,11 @@ import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox, ElNotification } from 'element-plus';
 import dayjs from 'dayjs';
 import { apiClient } from '../api/client';
+import { changingPassword, clearSession, currentUser, saveSession } from '../api/session';
+import { collectorQueue, collectorQueueText, refreshCollectorQueue } from '../api/collectorStatus';
 
 const route = useRoute();
 const router = useRouter();
-
-const currentUser = ref<any>(
-  JSON.parse(localStorage.getItem('compass_user') || '{"displayName":"买手"}')
-);
 
 const overview = reactive({
   counts: {
@@ -341,6 +357,33 @@ const diagnosis = ref<DbDiagnosis | null>(null);
 const diagnosisError = ref('');
 const dbActionError = ref('');
 const isDatabaseAdmin = computed(() => currentUser.value?.role === 'admin');
+const passwordDialog = ref(false);
+const passwordForm = reactive({ currentPassword: '', newPassword: '', confirm: '' });
+
+function resetPasswordForm() {
+  Object.assign(passwordForm, { currentPassword: '', newPassword: '', confirm: '' });
+}
+
+async function changeMyPassword() {
+  if (changingPassword.value) return;
+  const { currentPassword, newPassword, confirm } = passwordForm;
+  const length = [...newPassword].length;
+  if (!currentPassword || length < 8 || length > 128 || newPassword !== confirm) {
+    ElMessage.warning('请填写原密码，并确认两次输入的 8 至 128 位新密码一致');
+    return;
+  }
+  changingPassword.value = true;
+  try {
+    const { data } = await apiClient.post('/auth/change-password', { currentPassword, newPassword });
+    saveSession(data.token, data.user);
+    passwordDialog.value = false;
+    ElMessage.success('密码已更新，其他设备需重新登录');
+  } catch (error: any) {
+    ElMessage.error(error.message);
+  } finally {
+    changingPassword.value = false;
+  }
+}
 const dbOperationRunning = computed(() => provisioningDb.value || reconnectingDb.value);
 const remoteDbConnected = computed(() => overview.database.connected && overview.database.activeMode.startsWith('remote'));
 const dbModeLabel = computed(() => {
@@ -359,6 +402,8 @@ const importingCookie = ref(false);
 
 let pollTimer: number | null = null;
 let qrPollTimer: number | null = null;
+let queuePollTimer: number | null = null;
+let screenshotInFlight = false;
 
 const topUnreadAlert = computed(() => alerts.value.find((a) => !a.is_read) || null);
 
@@ -382,6 +427,8 @@ async function fetchOverview() {
 }
 
 async function refreshLoginScreenshot() {
+  if (screenshotInFlight || collectorQueue.value?.busy || collectorQueue.value?.pendingCount) return;
+  screenshotInFlight = true;
   try {
     const { data } = await apiClient.get('/collector/login-screenshot');
     const wasLoggedOut = !overview.collector.loggedIn;
@@ -396,6 +443,8 @@ async function refreshLoginScreenshot() {
     }
   } catch {
     // Ignore transient screenshot errors while navigating
+  } finally {
+    screenshotInFlight = false;
   }
 }
 
@@ -494,6 +543,7 @@ async function handleImportCookie() {
 }
 
 async function handleLogoutCompass() {
+  if (!isDatabaseAdmin.value) return;
   await apiClient.post('/collector/logout');
   overview.collector.loggedIn = false;
   overview.collector.accountHint = '';
@@ -576,9 +626,10 @@ async function readAllAlerts() {
 
 function handleUserCmd(cmd: string) {
   if (cmd === 'logout') {
-    localStorage.removeItem('compass_token');
-    localStorage.removeItem('compass_user');
+    clearSession();
     router.push('/login');
+  } else if (cmd === 'password') {
+    passwordDialog.value = true;
   } else if (cmd === 'refresh') {
     fetchOverview();
     ElMessage.success('状态已刷新');
@@ -587,11 +638,14 @@ function handleUserCmd(cmd: string) {
 
 onMounted(() => {
   fetchOverview();
+  void refreshCollectorQueue();
+  queuePollTimer = window.setInterval(refreshCollectorQueue, 2500);
   pollTimer = window.setInterval(fetchOverview, 12000);
 });
 
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer);
+  if (queuePollTimer) clearInterval(queuePollTimer);
   stopLoginPolling();
 });
 </script>
@@ -599,6 +653,13 @@ onUnmounted(() => {
 <style scoped>
 .layout-root {
   min-height: 100vh;
+}
+.collector-queue {
+  padding: 5px 20px;
+  color: #6b4900;
+  background: #fdf6e7;
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 .header-container {
   padding: 0;

@@ -2,12 +2,31 @@ import bcrypt from 'bcryptjs';
 import { type DatabaseQuery, dbQuery, getDbStatus } from './database.js';
 
 export const SCHEMA_DDL = `
+CREATE TABLE IF NOT EXISTS shop_origin_memory (
+  id SERIAL PRIMARY KEY,
+  shop_name VARCHAR(255) UNIQUE NOT NULL,
+  origin_city VARCHAR(128) NOT NULL,
+  source VARCHAR(32) NOT NULL DEFAULT 'manual',
+  updated_by VARCHAR(64) NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+  id SERIAL PRIMARY KEY,
+  setting_key VARCHAR(64) UNIQUE NOT NULL,
+  setting_value TEXT NOT NULL,
+  updated_by VARCHAR(64) NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS team_users (
   id SERIAL PRIMARY KEY,
   username VARCHAR(64) UNIQUE NOT NULL,
   display_name VARCHAR(64) NOT NULL,
   password_hash VARCHAR(255) NOT NULL,
   role VARCHAR(32) NOT NULL DEFAULT 'buyer',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  token_version INTEGER NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -155,6 +174,14 @@ export async function ensureSchemaAndSeed(
   for (const stmt of statements) {
     await query(stmt);
   }
+  await query('ALTER TABLE team_users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE');
+  await query('ALTER TABLE team_users ADD COLUMN IF NOT EXISTS token_version INTEGER DEFAULT 1');
+  await query('UPDATE team_users SET is_active = TRUE WHERE is_active IS NULL');
+  await query('UPDATE team_users SET token_version = 1 WHERE token_version IS NULL');
+  await query('ALTER TABLE team_users ALTER COLUMN is_active SET DEFAULT TRUE');
+  await query('ALTER TABLE team_users ALTER COLUMN is_active SET NOT NULL');
+  await query('ALTER TABLE team_users ALTER COLUMN token_version SET DEFAULT 1');
+  await query('ALTER TABLE team_users ALTER COLUMN token_version SET NOT NULL');
   await beforeSeed?.();
 
   // Seed default team accounts if empty

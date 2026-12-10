@@ -8,6 +8,8 @@
     "start": "tsx src/index.ts",
     "build": "tsc",
     "test:e2e": "tsx src/scripts/verifyAll.ts",
+    "test:p0": "tsx src/scripts/verifyP0Security.ts",
+    "test:p1": "tsx src/scripts/verifyP1Workflow.ts",
     "test:wpc-sync": "npm run build && node --test dist/scripts/verifyWpcSync.js",
     "sync:wpc": "tsx src/scripts/syncLocalToRemote.ts"
   },

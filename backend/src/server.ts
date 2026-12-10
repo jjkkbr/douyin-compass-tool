@@ -10,6 +10,7 @@ import { closeDatabaseConnection, getDbStatus, initDatabaseConnection, startAuto
 import { ensureSchemaAndSeed } from './db/schema.js';
 import { finishWpcReconnect, prepareWpcReconnect } from './db/wpcProvisionService.js';
 import { reloadSchedulerJobs, stopSchedulerJobs } from './services/schedulerService.js';
+import { startBackupScheduler, stopBackupScheduler } from './services/backupService.js';
 import { closeCompassCollector } from './collector/compassCollector.js';
 import { apiRouter } from './routes/api.js';
 
@@ -50,9 +51,17 @@ export async function startServer(options: { desktopKey?: string } = {}) {
   }
   app.use(express.json({ limit: '25mb' }));
   app.use('/uploads/images', express.static(config.paths.imagesDir));
+  app.use('/luopan/uploads/images', express.static(config.paths.imagesDir));
   app.use('/api', apiRouter);
+  app.use('/luopan/api', apiRouter);
   if (fs.existsSync(indexFile)) {
+    app.use('/luopan', express.static(frontendDist));
     app.use(express.static(frontendDist));
+    app.get('/luopan/*', (req, res, next) => {
+      if (req.path === '/luopan/api' || req.path.startsWith('/luopan/api/')
+          || req.path === '/luopan/uploads' || req.path.startsWith('/luopan/uploads/')) return next();
+      res.sendFile(indexFile);
+    });
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api') || req.path.startsWith('/uploads')) return next();
       res.sendFile(indexFile);
@@ -69,15 +78,20 @@ export async function startServer(options: { desktopKey?: string } = {}) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('HTTP listener has no port');
   port = address.port;
+  startBackupScheduler();
 
   return {
     port,
     async close() {
       stopSchedulerJobs();
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-      await closeCompassCollector();
-      await closed;
-      await closeDatabaseConnection();
+      server.closeIdleConnections();
+      try {
+        await Promise.all([closed, stopBackupScheduler()]);
+        await closeCompassCollector();
+      } finally {
+        await closeDatabaseConnection();
+      }
     },
   };
 }

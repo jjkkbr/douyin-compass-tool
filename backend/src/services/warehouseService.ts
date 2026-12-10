@@ -1,4 +1,4 @@
-import { dbQuery } from '../db/database.js';
+import { dbQuery, type DatabaseQuery } from '../db/database.js';
 
 export interface WarehouseRule {
   id: number;
@@ -7,18 +7,18 @@ export interface WarehouseRule {
   priority: number;
 }
 
-export async function listWarehouseRules(): Promise<WarehouseRule[]> {
-  const res = await dbQuery<WarehouseRule>(
+export async function listWarehouseRules(query: DatabaseQuery = dbQuery): Promise<WarehouseRule[]> {
+  const res = await query<WarehouseRule>(
     'SELECT id, origin_keyword, warehouse_name, priority FROM warehouse_rules ORDER BY priority ASC, id ASC'
   );
   return res.rows;
 }
 
-export async function mapOriginToWarehouse(originCity: string): Promise<string> {
+export async function mapOriginToWarehouse(originCity: string, query: DatabaseQuery = dbQuery): Promise<string> {
   const cleaned = (originCity || '').trim();
   if (!cleaned) return '';
 
-  const rules = await listWarehouseRules();
+  const rules = await listWarehouseRules(query);
   for (const rule of rules) {
     if (cleaned.includes(rule.origin_keyword)) {
       return rule.warehouse_name;

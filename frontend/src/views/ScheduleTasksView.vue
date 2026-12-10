@@ -40,7 +40,7 @@
             <el-switch v-model="row.is_enabled" @change="toggleEnabled(row)" />
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="180" align="center" fixed="right">
+        <el-table-column label="操作" width="238" align="center" fixed="right">
           <template #default="{ row }">
             <el-button
               size="small"
@@ -51,6 +51,7 @@
             >
               立即执行
             </el-button>
+            <el-button size="small" link type="primary" @click="openEditDialog(row)">编辑</el-button>
             <el-button size="small" link @click="openLogsDrawer(row.id)">日志</el-button>
             <el-popconfirm title="确认删除该定时任务？" @confirm="deleteTask(row.id)">
               <template #reference>
@@ -62,9 +63,9 @@
       </el-table>
     </el-card>
 
-    <!-- 新建任务弹窗 -->
-    <el-dialog v-model="dialogVisible" title="配置定时自动采集任务" width="540px">
-      <el-form :model="form" label-width="125px">
+    <el-dialog v-model="dialogVisible" :title="editingId === null ? '新建定时自动采集任务' : '编辑定时自动采集任务'"
+      width="min(540px, 94vw)" :close-on-click-modal="!savingTask">
+      <el-form :model="form" label-position="top" @submit.prevent="saveTask">
         <el-form-item label="任务名称">
           <el-input v-model="form.taskName" placeholder="如：JeepSpirit男装每日TOP20" />
         </el-form-item>
@@ -107,21 +108,21 @@
         </el-form-item>
         <el-form-item label="每日执行时间">
           <div style="display: flex; gap: 10px; align-items: center; width: 100%">
-            <el-time-select
+            <el-input
               v-model="dailyTime"
-              start="06:00"
-              step="00:30"
-              end="23:30"
-              placeholder="选择每日时间"
+              type="time"
+              aria-label="每日执行时间"
+              style="width: 132px"
               @change="syncCronFromDailyTime"
             />
-            <el-input v-model="form.cronExpr" placeholder="Cron 表达式" style="flex: 1" />
+            <el-input v-model="form.cronExpr" placeholder="Cron 表达式" aria-label="Cron 表达式" style="flex: 1"
+              @change="dailyTime = dailyTimeFromCron(form.cronExpr)" />
           </div>
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="saveTask">保存并启用</el-button>
+        <el-button :disabled="savingTask" @click="dialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="savingTask" @click="saveTask">{{ editingId === null ? '保存并启用' : '保存修改' }}</el-button>
       </template>
     </el-dialog>
 
@@ -164,8 +165,10 @@ const logsDrawer = ref(false);
 const logs = ref<any[]>([]);
 const runningId = ref<number | null>(null);
 const dailyTime = ref('09:00');
+const editingId = ref<number | null>(null);
+const savingTask = ref(false);
 
-const form = reactive({
+const defaultTask = {
   taskName: 'JeepSpirit男装每日TOP10',
   brandKeyword: 'jeepspirit',
   categoryPath: '服饰内衣 / 服装 / 男装',
@@ -173,7 +176,8 @@ const form = reactive({
   timeRange: '近7天',
   topN: 10,
   cronExpr: '0 9 * * *',
-});
+};
+const form = reactive({ ...defaultTask });
 
 function formatTime(val: string) {
   return dayjs(val).format('MM-DD HH:mm:ss');
@@ -183,6 +187,12 @@ function syncCronFromDailyTime(val: string) {
   if (!val) return;
   const [hh, mm] = val.split(':');
   form.cronExpr = `${Number(mm)} ${Number(hh)} * * *`;
+}
+
+function dailyTimeFromCron(expression: string) {
+  const match = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/.exec(expression.trim());
+  if (!match || Number(match[1]) > 59 || Number(match[2]) > 23) return '';
+  return `${match[2].padStart(2, '0')}:${match[1].padStart(2, '0')}`;
 }
 
 async function loadTasks() {
@@ -196,18 +206,43 @@ async function loadTasks() {
 }
 
 function openCreateDialog() {
+  editingId.value = null;
+  Object.assign(form, defaultTask);
+  dailyTime.value = dailyTimeFromCron(form.cronExpr);
+  dialogVisible.value = true;
+}
+
+function openEditDialog(row: {
+  id: number; task_name: string; brand_keyword: string; category_path: string;
+  rank_type: string; time_range: string; top_n: number; cron_expr: string;
+}) {
+  editingId.value = row.id;
+  Object.assign(form, {
+    taskName: row.task_name, brandKeyword: row.brand_keyword, categoryPath: row.category_path,
+    rankType: row.rank_type, timeRange: row.time_range, topN: row.top_n, cronExpr: row.cron_expr,
+  });
+  dailyTime.value = dailyTimeFromCron(form.cronExpr);
   dialogVisible.value = true;
 }
 
 async function saveTask() {
+  if (savingTask.value) return;
+  savingTask.value = true;
   try {
-    await apiClient.post('/tasks', form);
-    ElMessage.success('定时采集任务已创建');
+    if (editingId.value === null) {
+      await apiClient.post('/tasks', form);
+      ElMessage.success('定时采集任务已创建');
+    } else {
+      await apiClient.patch(`/tasks/${editingId.value}`, form);
+      ElMessage.success('定时采集任务已更新');
+    }
     dialogVisible.value = false;
     await loadTasks();
     emit('refresh-overview');
   } catch (err: any) {
     ElMessage.error(err.message);
+  } finally {
+    savingTask.value = false;
   }
 }
 

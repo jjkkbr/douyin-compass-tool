@@ -1,7 +1,8 @@
 import axios from 'axios';
+import { changingPassword, clearSession } from './session';
 
 export const apiClient = axios.create({
-  baseURL: '/api',
+  baseURL: `${import.meta.env.BASE_URL}api`,
   timeout: 120000,
 });
 
@@ -15,13 +16,27 @@ apiClient.interceptors.request.use((cfg) => {
 
 apiClient.interceptors.response.use(
   (resp) => resp,
-  (err) => {
-    if (err?.response?.status === 401 && !window.location.pathname.startsWith('/login')) {
-      localStorage.removeItem('compass_token');
-      localStorage.removeItem('compass_user');
-      window.location.href = '/login';
+  async (err) => {
+    const token = localStorage.getItem('compass_token');
+    const auth = err?.config?.headers?.Authorization;
+    if (err?.response?.status === 401 && !window.location.pathname.endsWith('/login')
+      && (!changingPassword.value || err?.config?.url === '/auth/change-password')
+      && (!token || auth === `Bearer ${token}`)) {
+      clearSession();
+      window.location.href = `${import.meta.env.BASE_URL}login`;
     }
-    const msg = err?.response?.data?.error || err.message || '请求失败';
-    return Promise.reject(new Error(msg));
+    const body = err?.response?.data;
+    const message = body instanceof Blob && body.type.includes('application/json')
+      ? await readBlobError(body)
+      : body?.error;
+    throw new Error(message || err.message || '请求失败');
   }
 );
+
+async function readBlobError(blob: Blob): Promise<string | undefined> {
+  try {
+    return JSON.parse(await blob.text()).error;
+  } catch {
+    return undefined;
+  }
+}

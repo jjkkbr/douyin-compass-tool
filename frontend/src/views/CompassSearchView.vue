@@ -141,6 +141,9 @@
         </div>
       </div>
 
+      <p v-if="searching || collectorQueueText" class="queue-hint" role="status">
+        {{ collectorQueueText || '检索请求已提交，正在等待结果。' }}
+      </p>
       <el-table
         ref="tableRef"
         v-loading="searching"
@@ -216,6 +219,8 @@
 import { reactive, ref } from 'vue';
 import { ElMessage, ElNotification } from 'element-plus';
 import { apiClient } from '../api/client';
+import { collectorQueueText, refreshCollectorQueue } from '../api/collectorStatus';
+import { appBaseUrl, resolveUploadUrl } from '../api/paths';
 
 const emit = defineEmits<{
   (e: 'refresh-overview'): void;
@@ -270,17 +275,20 @@ function onSelectionChange(rows: any[]) {
 
 function resolveThumbUrl(url: string): string {
   if (!url) return '';
-  if (url.startsWith('data:') || url.startsWith('/')) return url;
-  return `/api/proxy-image?mode=thumb&url=${encodeURIComponent(url)}`;
+  if (url.startsWith('data:')) return url;
+  if (url.startsWith('/')) return resolveUploadUrl(url);
+  return `${appBaseUrl}api/proxy-image?mode=thumb&url=${encodeURIComponent(url)}`;
 }
 
 function resolveFullUrl(url: string): string {
   if (!url) return '';
-  if (url.startsWith('data:') || url.startsWith('/')) return url;
-  return `/api/proxy-image?mode=full&url=${encodeURIComponent(url)}`;
+  if (url.startsWith('data:')) return url;
+  if (url.startsWith('/')) return resolveUploadUrl(url);
+  return `${appBaseUrl}api/proxy-image?mode=full&url=${encodeURIComponent(url)}`;
 }
 
 async function handleSearch() {
+  if (searching.value) return;
   searching.value = true;
   try {
     const { data } = await apiClient.post('/compass/search', searchForm);
@@ -294,6 +302,7 @@ async function handleSearch() {
     }
   } finally {
     searching.value = false;
+    void refreshCollectorQueue();
   }
 }
 
@@ -343,6 +352,11 @@ function handleRegisterTopN(n: number) {
 </script>
 
 <style scoped>
+.queue-hint {
+  margin: 0 0 10px;
+  color: #6b4900;
+  font-size: 13px;
+}
 .filter-card {
   border-radius: 10px;
 }

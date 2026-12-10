@@ -35,6 +35,12 @@ export interface CompassRankItem {
   demoColorHex?: string;
 }
 
+export interface CollectorQueueStatus {
+  busy: boolean;
+  pendingCount: number;
+  currentTask: string | null;
+}
+
 export interface CollectorStatus {
   browserOpen: boolean;
   loggedIn: boolean;
@@ -43,6 +49,7 @@ export interface CollectorStatus {
   lastCheckedAt: string;
   requiresManualAction: boolean;
   manualActionReason?: string;
+  queue?: CollectorQueueStatus;
 }
 
 const COMPASS_RANK_URL = 'https://compass.jinritemai.com/shop/chance/rank-product';
@@ -50,6 +57,28 @@ const COMPASS_LOGIN_URL = 'https://compass.jinritemai.com/login';
 
 let browserContext: BrowserContext | null = null;
 let mainPage: Page | null = null;
+let queueTail: Promise<void> = Promise.resolve();
+let pendingCount = 0;
+let currentTask: string | null = null;
+
+export function enqueueCollectorTask<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  pendingCount += 1;
+  const task = queueTail.then(async () => {
+    pendingCount -= 1;
+    currentTask = label;
+    try {
+      return await fn();
+    } finally {
+      currentTask = null;
+    }
+  });
+  queueTail = task.then(() => {}, () => {});
+  return task;
+}
+
+function serializeCollectorTask<Args extends unknown[], Result>(label: string, fn: (...args: Args) => Promise<Result>) {
+  return (...args: Args) => enqueueCollectorTask(label, () => fn(...args));
+}
 let cachedStatus: CollectorStatus = {
   browserOpen: false,
   loggedIn: false,
@@ -295,7 +324,7 @@ async function inspectPageAuthAndGuard(page: Page, waitSettle = false): Promise<
   return cachedStatus;
 }
 
-export async function openCompassLoginWindow(bringToFront = true): Promise<CollectorStatus> {
+async function openLoginWindow(bringToFront = true): Promise<CollectorStatus> {
   const page = await ensureBrowserPage();
   const curUrl = page.url();
 
@@ -313,7 +342,7 @@ export async function openCompassLoginWindow(bringToFront = true): Promise<Colle
   return status;
 }
 
-export async function focusControlledBrowserWindow(): Promise<CollectorStatus> {
+async function focusBrowserWindow(): Promise<CollectorStatus> {
   const page = await ensureBrowserPage();
   if (!page.url().includes('compass.jinritemai.com')) {
     await page.goto(COMPASS_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
@@ -404,7 +433,7 @@ async function tryRefreshExpiredQrOnPage(page: Page, forceClick = false): Promis
 /**
  * 截取受控浏览器当前的登录页/二维码画面，若检测到「二维码已过期」会自动点击刷新！
  */
-export async function captureLoginPageScreenshot(): Promise<{
+async function captureLoginScreenshot(): Promise<{
   status: CollectorStatus;
   screenshotDataUrl: string;
 }> {
@@ -442,7 +471,7 @@ export async function captureLoginPageScreenshot(): Promise<{
 /**
  * 手动强制刷新二维码：优先点击页面「刷新」按钮，若未找到则直接重载登录页生成全新二维码
  */
-export async function forceRefreshLoginQr(): Promise<{
+async function refreshLoginQr(): Promise<{
   status: CollectorStatus;
   screenshotDataUrl: string;
 }> {
@@ -455,13 +484,13 @@ export async function forceRefreshLoginQr(): Promise<{
       await sleep(1800);
     }
   }
-  return captureLoginPageScreenshot();
+  return captureLoginScreenshot();
 }
 
 /**
  * 支持用户在前端实时画面上直接鼠标点击对应位置（如点击刷新按钮、切换扫码/账密等）
  */
-export async function clickOnControlledPage(
+async function clickPage(
   xRatio: number,
   yRatio: number
 ): Promise<{
@@ -585,7 +614,7 @@ function extractCookiePairsFromAnyFormat(rawInput: string): Array<{ name: string
   return parsed;
 }
 
-export async function importCompassCookies(rawCookieString: string): Promise<CollectorStatus> {
+async function importCookies(rawCookieString: string): Promise<CollectorStatus> {
   const parsedPairs = extractCookiePairsFromAnyFormat(rawCookieString);
   if (parsedPairs.length === 0) {
     throw new Error('未能识别出有效的 Cookie，请按下方图示使用「复制为 cURL (bash)」粘贴');
@@ -611,7 +640,7 @@ export async function importCompassCookies(rawCookieString: string): Promise<Col
   return inspectPageAuthAndGuard(page, true);
 }
 
-export async function logoutCompassSession(): Promise<void> {
+async function logoutSession(): Promise<void> {
   if (browserContext) {
     await browserContext.clearCookies();
   }
@@ -630,6 +659,7 @@ export async function logoutCompassSession(): Promise<void> {
 }
 
 export async function checkCollectorStatus(probeActive = true): Promise<CollectorStatus> {
+  if (currentTask !== null || pendingCount > 0) return statusWithQueue();
   if (!browserContext || !mainPage || mainPage.isClosed()) {
     cachedStatus = {
       browserOpen: false,
@@ -639,15 +669,21 @@ export async function checkCollectorStatus(probeActive = true): Promise<Collecto
       lastCheckedAt: new Date().toISOString(),
       requiresManualAction: false,
     };
-    return cachedStatus;
+    return statusWithQueue();
   }
   if (probeActive) {
-    return inspectPageAuthAndGuard(mainPage, false);
+    await enqueueCollectorTask('检查登录状态', async () => {
+      if (mainPage && !mainPage.isClosed()) await inspectPageAuthAndGuard(mainPage, false);
+    });
   }
-  return { ...cachedStatus };
+  return statusWithQueue();
 }
 
-export async function closeCompassCollector(): Promise<void> {
+function statusWithQueue(): CollectorStatus {
+  return { ...cachedStatus, queue: { busy: currentTask !== null, pendingCount, currentTask } };
+}
+
+async function closeCollector(): Promise<void> {
   const context = browserContext;
   browserContext = null;
   mainPage = null;
@@ -1168,7 +1204,7 @@ async function generateDemoCompassResults(params: CompassSearchParams): Promise<
 /**
  * 执行罗盘商品榜单检索（真实已登录浏览器环境拦截 + DOM 双重融合）
  */
-export async function searchCompassRankProducts(
+async function searchRankProducts(
   params: CompassSearchParams
 ): Promise<{ items: CompassRankItem[]; sourceMode: 'live' | 'demo' }> {
   if (params.mode === 'demo') {
@@ -1520,7 +1556,7 @@ export async function searchCompassRankProducts(
   }
 }
 
-export async function enrichProductDetailFromStorePage(
+async function enrichProductDetail(
   item: CompassRankItem,
   sourceMode: 'live' | 'demo'
 ): Promise<{ originCity: string; sales7dExact: number | null }> {
@@ -1607,3 +1643,14 @@ export async function enrichProductDetailFromStorePage(
     sales7dExact: capturedExactSales,
   };
 }
+
+export const openCompassLoginWindow = serializeCollectorTask('打开抖店登录窗口', openLoginWindow);
+export const focusControlledBrowserWindow = serializeCollectorTask('前置浏览器窗口', focusBrowserWindow);
+export const captureLoginPageScreenshot = serializeCollectorTask('读取登录二维码', captureLoginScreenshot);
+export const forceRefreshLoginQr = serializeCollectorTask('刷新登录二维码', refreshLoginQr);
+export const clickOnControlledPage = serializeCollectorTask('操作登录页面', clickPage);
+export const importCompassCookies = serializeCollectorTask('导入抖店登录态', importCookies);
+export const logoutCompassSession = serializeCollectorTask('退出抖店登录', logoutSession);
+export const searchCompassRankProducts = serializeCollectorTask('检索商品榜单', searchRankProducts);
+export const enrichProductDetailFromStorePage = serializeCollectorTask('采集商品详情', enrichProductDetail);
+export const closeCompassCollector = serializeCollectorTask('关闭浏览器', closeCollector);

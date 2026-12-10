@@ -53,6 +53,7 @@ import { reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import { apiClient } from '../api/client';
+import { saveSession } from '../api/session';
 
 const router = useRouter();
 const loading = ref(false);
@@ -74,8 +75,7 @@ async function handleLogin() {
   loading.value = true;
   try {
     const { data } = await apiClient.post('/auth/login', form);
-    localStorage.setItem('compass_token', data.token);
-    localStorage.setItem('compass_user', JSON.stringify(data.user));
+    saveSession(data.token, data.user);
     ElMessage.success(`欢迎回来，${data.user.displayName}`);
     router.push('/compass');
   } catch (err: any) {

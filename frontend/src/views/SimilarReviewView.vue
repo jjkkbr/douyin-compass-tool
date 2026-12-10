@@ -4,17 +4,30 @@
       <div class="header-bar">
         <div>
           <h3 style="margin: 0 0 4px">疑似跨店同款待审列表</h3>
-          <span style="font-size: 13px; color: #64748b">
-            当不同店铺售卖主图高度相似的服装款式时，系统不会盲目跳过或重复入库，而是放入此列表由买手对比主图后一键确认。
+          <span v-if="threshold !== null" class="threshold-label">
+            当前判定阈值：{{ threshold }}%
           </span>
         </div>
 
-        <el-radio-group v-model="statusFilter" @change="loadReviews">
+        <el-radio-group v-model="statusFilter" :disabled="resolving" @change="changeStatus">
           <el-radio-button value="pending">待买手审核</el-radio-button>
           <el-radio-button value="ignored">已确认同款(忽略)</el-radio-button>
           <el-radio-button value="approved">非同款(已放行入库)</el-radio-button>
           <el-radio-button value="all">全部记录</el-radio-button>
         </el-radio-group>
+      </div>
+      <div v-if="statusFilter === 'pending' && pageItems.length" class="review-toolbar">
+        <el-checkbox :model-value="allPageSelected" :indeterminate="selectedIds.length > 0 && !allPageSelected"
+          :disabled="resolving || loading" @change="selectCurrentPage">
+          {{ allPageSelected ? '取消全选' : '全选当前页' }}
+        </el-checkbox>
+        <span>已选 {{ selectedIds.length }} 项</span>
+        <el-button size="small" type="warning" :disabled="!selectedIds.length || resolving || loading" @click="resolveBatch('ignore')">
+          批量确认同款（忽略）
+        </el-button>
+        <el-button size="small" type="success" :disabled="!selectedIds.length || resolving || loading" @click="resolveBatch('approve')">
+          批量放行入库
+        </el-button>
       </div>
     </el-card>
 
@@ -22,15 +35,17 @@
       <el-empty v-if="items.length === 0" description="当前没有待审核的疑似同款商品" />
 
       <div v-else class="review-grid">
-        <el-card v-for="row in items" :key="row.id" shadow="never" class="compare-card">
+        <el-card v-for="row in pageItems" :key="row.id" shadow="never" class="compare-card">
+          <el-checkbox v-if="statusFilter === 'pending' && row.review_status === 'pending'" v-model="selectedIds"
+            :value="row.id" :disabled="resolving" :aria-label="`选择 ${parseCandidate(row).title}`" />
           <div class="compare-row">
             <!-- 新抓取候选商品 -->
             <div class="side-box candidate">
               <div class="side-badge new">新抓取上榜商品（待确认）</div>
               <div class="side-body">
                 <el-image
-                  :src="parseCandidate(row).imageLocalPath || parseCandidate(row).imageUrl"
-                  :preview-src-list="[parseCandidate(row).imageLocalPath || parseCandidate(row).imageUrl]"
+                  :src="resolveUploadUrl(parseCandidate(row).imageLocalPath || parseCandidate(row).imageUrl || '')"
+                  :preview-src-list="[resolveUploadUrl(parseCandidate(row).imageLocalPath || parseCandidate(row).imageUrl || '')]"
                   preview-teleported
                   fit="cover"
                   class="compare-img"
@@ -65,10 +80,10 @@
               <div class="sim-label">主图视觉相似度</div>
 
               <div v-if="row.review_status === 'pending'" class="decision-btns">
-                <el-button type="warning" size="small" @click="resolveItem(row.id, 'ignore')">
+                <el-button type="warning" size="small" :disabled="resolving" @click="resolveItem(row.id, 'ignore')">
                   确认同款（忽略）
                 </el-button>
-                <el-button type="success" size="small" plain @click="resolveItem(row.id, 'approve')">
+                <el-button type="success" size="small" plain :disabled="resolving" @click="resolveItem(row.id, 'approve')">
                   非同款（正式入库）
                 </el-button>
               </div>
@@ -87,8 +102,8 @@
               <div class="side-badge matched">选品库内已有款式</div>
               <div class="side-body">
                 <el-image
-                  :src="row.matched_image_local_path"
-                  :preview-src-list="[row.matched_image_local_path]"
+                  :src="resolveUploadUrl(row.matched_image_local_path || '')"
+                  :preview-src-list="[resolveUploadUrl(row.matched_image_local_path || '')]"
                   preview-teleported
                   fit="cover"
                   class="compare-img"
@@ -114,21 +129,34 @@
           </div>
         </el-card>
       </div>
+      <el-pagination v-if="items.length > pageSize" class="review-pagination" v-model:current-page="page"
+        :page-size="pageSize" :total="items.length" :pager-count="5" :disabled="resolving" layout="prev, pager, next"
+        @current-change="selectedIds = []" />
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import dayjs from 'dayjs';
 import { apiClient } from '../api/client';
+import { resolveUploadUrl } from '../api/paths';
 
 const emit = defineEmits<{ (e: 'refresh-overview'): void }>();
 
 const statusFilter = ref('pending');
 const loading = ref(false);
 const items = ref<any[]>([]);
+const threshold = ref<number | null>(null);
+const page = ref(1);
+const pageSize = 20;
+const selectedIds = ref<number[]>([]);
+const resolving = ref(false);
+const pageItems = computed(() => items.value.slice((page.value - 1) * pageSize, page.value * pageSize));
+const pendingIds = computed(() => pageItems.value.filter((row) => row.review_status === 'pending').map((row) => row.id));
+const allPageSelected = computed(() => pendingIds.value.length > 0 && pendingIds.value.length === selectedIds.value.length);
+let listRequest = 0;
 
 function parseCandidate(row: any) {
   if (!row.candidate_payload) return {};
@@ -142,18 +170,34 @@ function formatDate(val: string) {
 }
 
 async function loadReviews() {
+  const request = ++listRequest;
   loading.value = true;
   try {
     const { data } = await apiClient.get('/reviews', { params: { status: statusFilter.value } });
+    if (request !== listRequest) return;
+    selectedIds.value = [];
     items.value = data.items || [];
+    page.value = Math.min(page.value, Math.max(1, Math.ceil(items.value.length / pageSize)));
   } catch (err: any) {
-    ElMessage.error(err.message);
+    if (request === listRequest) ElMessage.error(err.message);
   } finally {
-    loading.value = false;
+    if (request === listRequest) loading.value = false;
   }
 }
 
+function changeStatus() {
+  page.value = 1;
+  items.value = [];
+  selectedIds.value = [];
+  loadReviews();
+}
+
+function selectCurrentPage(selected: boolean | string | number) {
+  selectedIds.value = selected === true ? [...pendingIds.value] : [];
+}
+
 async function resolveItem(id: number, action: 'ignore' | 'approve') {
+  resolving.value = true;
   try {
     await apiClient.post(`/reviews/${id}/resolve`, { action });
     ElMessage.success(action === 'ignore' ? '已确认为跨店同款并忽略' : '已作为新款正式转入选品数据库');
@@ -161,10 +205,31 @@ async function resolveItem(id: number, action: 'ignore' | 'approve') {
     emit('refresh-overview');
   } catch (err: any) {
     ElMessage.error(err.message);
+  } finally {
+    resolving.value = false;
   }
 }
 
-onMounted(loadReviews);
+async function resolveBatch(action: 'ignore' | 'approve') {
+  resolving.value = true;
+  try {
+    const { data } = await apiClient.post('/reviews/batch-resolve', { ids: selectedIds.value, action });
+    ElMessage.success(`已处理 ${data.result.processedCount} 项，跳过 ${data.result.skippedCount} 项`);
+  } catch (err: any) {
+    ElMessage.error(err.message);
+  } finally {
+    await loadReviews();
+    emit('refresh-overview');
+    resolving.value = false;
+  }
+}
+
+onMounted(() => {
+  loadReviews();
+  apiClient.get('/system/settings').then(({ data }) => {
+    threshold.value = data.similarityThreshold;
+  }).catch((error: Error) => ElMessage.error(error.message));
+});
 </script>
 
 <style scoped>
@@ -173,7 +238,12 @@ onMounted(loadReviews);
   justify-content: space-between;
   align-items: center;
   gap: 16px;
+  flex-wrap: wrap;
 }
+.threshold-label { color: #64748b; font-size: 13px; }
+.review-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.review-toolbar :deep(.el-button) { margin-left: 0; }
+.review-pagination { justify-content: flex-end; margin-top: 14px; }
 .review-grid {
   display: flex;
   flex-direction: column;
@@ -184,7 +254,7 @@ onMounted(loadReviews);
 }
 .compare-row {
   display: grid;
-  grid-template-columns: 1fr 200px 1fr;
+  grid-template-columns: minmax(0, 1fr) 200px minmax(0, 1fr);
   gap: 16px;
   align-items: center;
 }
@@ -227,6 +297,12 @@ onMounted(loadReviews);
   gap: 6px;
   font-size: 13px;
   color: #475569;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 900px) {
+  .compare-row { grid-template-columns: minmax(0, 1fr); }
+  .header-bar :deep(.el-radio-group) { row-gap: 6px; }
 }
 .item-title {
   font-weight: 600;

@@ -26,11 +26,14 @@
     "directories": { "output": "release" },
     "artifactName": "DouyinCompass-Setup-${version}-${arch}.${ext}",
     "npmRebuild": false,
-    "files": ["desktop/main.cjs"],
+    "files": ["desktop/main.cjs", "desktop/assets/app-icon-a-rhythm.png"],
     "extraResources": [
       { "from": "frontend/dist", "to": "frontend/dist" }
     ],
-    "win": { "signAndEditExecutable": false },
+    "win": {
+      "icon": "desktop/assets/app-icon-a-rhythm.png",
+      "signExecutable": false
+    },
     "nsis": {
       "oneClick": false,
       "perMachine": false,

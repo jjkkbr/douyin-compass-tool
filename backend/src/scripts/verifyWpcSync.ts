@@ -1,15 +1,31 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
-import { config } from '../config.js';
-import { closeDatabaseConnection, getDbStatus, queryLocalPglite, type DatabaseQuery } from '../db/database.js';
-import { ensureSchemaAndSeed, SCHEMA_DDL } from '../db/schema.js';
-import { diagnoseWpcConnection, prepareWpcReconnect, remoteExec, serverProvisionScript } from '../db/wpcProvisionService.js';
+import type { DatabaseQuery } from '../db/database.js';
 
 // Never open the app's disk database or target the real wpc host in this test.
+const temporaryRoot = await fs.realpath(os.tmpdir());
+const testDataDir = await fs.mkdtemp(path.join(temporaryRoot, 'compass-sync-test-'));
+after(async () => {
+  const resolved = await fs.realpath(testDataDir);
+  if (path.dirname(resolved) === temporaryRoot && path.basename(resolved).startsWith('compass-sync-test-')) {
+    await fs.rm(resolved, { recursive: true, force: true });
+  }
+});
+process.env.APP_DATA_DIR = testDataDir;
+process.env.APP_ENV_FILE = path.join(testDataDir, 'unused.env');
+const { config } = await import('../config.js');
+const { closeDatabaseConnection, getDbStatus, queryLocalPglite } = await import('../db/database.js');
+const { ensureSchemaAndSeed, SCHEMA_DDL } = await import('../db/schema.js');
+const { diagnoseWpcConnection, prepareWpcReconnect, remoteExec, serverProvisionScript } = await import('../db/wpcProvisionService.js');
 config.paths.pgliteDir = 'memory://';
+config.ssh.host = '';
 config.ssh.privateKeyPath = '';
+config.ssh.knownHostsPath = '';
 config.pg.password = 'test-only-password';
 
 const createTables = async (query: DatabaseQuery) => {
@@ -80,7 +96,7 @@ await test('missing SSH key stops diagnosis before making a connection', async (
   assert.deepEqual(result.steps.map((step) => step.status), ['error', 'skipped', 'skipped']);
 });
 
-await test('migration preserves all six tables and precision, is repeatable, and rolls back on failure', async () => {
+await test('migration preserves all eight tables and precision, is repeatable, and rolls back on failure', async () => {
   const remote = new PGlite();
   const withTransaction = <T>(run: (query: DatabaseQuery) => Promise<T>) => remote.transaction((tx) =>
     run(async <R>(sql: string, params?: any[]) => {
@@ -91,33 +107,47 @@ await test('migration preserves all six tables and precision, is repeatable, and
     }));
   try {
     await createTables(queryLocalPglite);
+    await queryLocalPglite('ALTER TABLE team_users DROP COLUMN is_active, DROP COLUMN token_version');
     await queryLocalPglite("INSERT INTO team_users (username,display_name,password_hash,role,created_at) VALUES ('admin','Fixture','fixture-hash','admin','2024-03-02 03:04:05.123456+00')");
     await queryLocalPglite("INSERT INTO warehouse_rules (origin_keyword,warehouse_name,priority) VALUES ('A','Local A',21), ('B','Local B',22)");
     await queryLocalPglite("INSERT INTO products (product_id,title,product_url,cost_price,updated_at) VALUES ('local','Local','https://example.invalid/p',123.45,'2024-03-03 03:04:05.012345+00'), ('shared','Local copy','',NULL,DEFAULT)");
     await queryLocalPglite("INSERT INTO rank_snapshots (product_id,snapshot_date,rank_position) VALUES ('local','2024-03-01',3)");
     await queryLocalPglite("INSERT INTO similar_review_queue (candidate_product_id,matched_product_id,similarity_score,candidate_payload) VALUES ('candidate','local',99.01,$1::jsonb)", ['{"id":9007199254740999,"items":["a",null]}']);
     await queryLocalPglite("INSERT INTO monitor_tasks (task_name,brand_keyword,category_path,last_run_at,is_enabled) VALUES ('task','brand','category','2024-03-01 00:00:00.111222+00',FALSE)");
+    await queryLocalPglite("INSERT INTO shop_origin_memory (shop_name,origin_city,source,updated_by) VALUES ('shop','Local city','manual','buyer')");
+    await queryLocalPglite("INSERT INTO app_settings (setting_key,setting_value,updated_by) VALUES ('similarity_threshold','90','admin')");
 
     await withTransaction(async (query) => {
       await createTables(query);
       await query("INSERT INTO products (product_id,title,product_url) VALUES ('shared','Remote copy','')");
       await query("INSERT INTO warehouse_rules (origin_keyword,warehouse_name,priority) VALUES ('A','Remote A',90)");
       await query("INSERT INTO system_alerts (alert_type,title,detail) VALUES ('db_fallback','','')");
+      await query("INSERT INTO shop_origin_memory (shop_name,origin_city) VALUES ('shop','Old city')");
+      await query("INSERT INTO app_settings (setting_key,setting_value) VALUES ('similarity_threshold','85')");
     });
 
     const status = getDbStatus();
     await assert.rejects(withTransaction((query) => prepareWpcReconnect(async <R>(sql: string, params?: any[]) => {
-      if (sql.startsWith('INSERT INTO rank_snapshots')) throw new Error('simulated migration failure');
+      if (sql.startsWith('INSERT INTO app_settings')) throw new Error('simulated migration failure');
       return query<R>(sql, params);
     })), /simulated migration failure/);
     assert.equal((await remote.query("SELECT 1 FROM products WHERE product_id='local'")).rows.length, 0);
     assert.equal((await remote.query<{ is_read: boolean }>('SELECT is_read FROM system_alerts')).rows[0].is_read, false);
+    assert.deepEqual((await remote.query('SELECT origin_city FROM shop_origin_memory')).rows, [{ origin_city: 'Old city' }]);
 
     assert.deepEqual(await withTransaction(prepareWpcReconnect), { users: 1, warehouseRules: 2, products: 1, snapshots: 1, reviews: 1, tasks: 1 });
-    assert.deepEqual(await withTransaction(prepareWpcReconnect), { users: 0, warehouseRules: 0, products: 0, snapshots: 0, reviews: 0, tasks: 0 });
+    assert.deepEqual(await withTransaction((query) => prepareWpcReconnect(async <R>(sql: string, params?: any[]) => {
+      const result = await query<R>(sql, params);
+      if (/^INSERT INTO (shop_origin_memory|app_settings) /.test(sql)) assert.equal(result.rowCount, 0);
+      return result;
+    })), { users: 0, warehouseRules: 0, products: 0, snapshots: 0, reviews: 0, tasks: 0 });
+    assert.deepEqual((await remote.query('SELECT shop_name, origin_city, source, updated_by FROM shop_origin_memory')).rows,
+      [{ shop_name: 'shop', origin_city: 'Local city', source: 'manual', updated_by: 'buyer' }]);
+    assert.deepEqual((await remote.query('SELECT setting_key, setting_value, updated_by FROM app_settings')).rows,
+      [{ setting_key: 'similarity_threshold', setting_value: '90', updated_by: 'admin' }]);
     assert.deepEqual(getDbStatus(), status);
     for (const [sql, expected] of [
-      ["SELECT password_hash, extract(microseconds FROM created_at)::text AS micros FROM team_users WHERE username='admin'", [{ password_hash: 'fixture-hash', micros: '5123456' }]],
+      ["SELECT password_hash, is_active, token_version, extract(microseconds FROM created_at)::text AS micros FROM team_users WHERE username='admin'", [{ password_hash: 'fixture-hash', is_active: true, token_version: 1, micros: '5123456' }]],
       ['SELECT warehouse_name, priority FROM warehouse_rules ORDER BY origin_keyword', [{ warehouse_name: 'Local A', priority: 21 }, { warehouse_name: 'Local B', priority: 22 }]],
       ['SELECT title FROM products ORDER BY product_id', [{ title: 'Local' }, { title: 'Remote copy' }]],
       ['SELECT rank_position FROM rank_snapshots', [{ rank_position: 3 }]],
@@ -126,6 +156,15 @@ await test('migration preserves all six tables and precision, is repeatable, and
       ['SELECT is_read FROM system_alerts', [{ is_read: true }]],
     ] as const) assert.deepEqual((await remote.query(sql)).rows, expected);
     assert.equal((await queryLocalPglite('SELECT * FROM products')).rowCount, 2);
+    await queryLocalPglite('ALTER TABLE team_users ADD COLUMN is_active BOOLEAN, ADD COLUMN token_version INTEGER');
+    await queryLocalPglite(`INSERT INTO team_users (username, display_name, password_hash, is_active, token_version)
+      VALUES ('disabled_member', 'Fixture', 'fixture-hash', FALSE, 7)`);
+    await ensureSchemaAndSeed(queryLocalPglite);
+    assert.deepEqual((await queryLocalPglite(`SELECT is_active, token_version FROM team_users WHERE username = 'admin'`)).rows,
+      [{ is_active: true, token_version: 1 }]);
+    assert.equal((await withTransaction(prepareWpcReconnect)).users, 1);
+    assert.deepEqual((await remote.query(`SELECT is_active, token_version FROM team_users WHERE username = 'disabled_member'`)).rows,
+      [{ is_active: false, token_version: 7 }]);
   } finally {
     await closeDatabaseConnection();
     await remote.close();

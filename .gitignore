@@ -3,6 +3,8 @@ dist/
 data/
 .desktop-build/
 release/
+frp/
+logs/
 .env
 .env.*
 !.env.example

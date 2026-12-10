@@ -432,6 +432,50 @@ export async function dbQuery<T = any>(sql: string, params: any[] = []): Promise
   }
 }
 
+export async function withDatabaseTransaction<T>(
+  work: (query: DatabaseQuery, mode: DbStatus['activeMode']) => Promise<T>,
+  readOnly = false,
+): Promise<T> {
+  while (migrationBarrier || openingFallback) await (migrationBarrier ?? openingFallback);
+  queriesInFlight += 1;
+  try {
+    const candidate = activeCandidate;
+    const mode = currentStatus.activeMode;
+    if (candidate) {
+      const client = await candidate.pool.connect();
+      try {
+        await client.query(readOnly ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN');
+        const result = await work(async <R = any>(sql: string, params: any[] = []) => {
+          const response = await client.query(sql, params);
+          return { rows: response.rows as R[], rowCount: response.rowCount ?? response.rows.length };
+        }, mode);
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
+    if (!currentStatus.connected) throw new Error('数据库连接尚未就绪');
+    const local = await ensureLocalPglite();
+    return await local.transaction(async (transaction) => {
+      if (readOnly) await transaction.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      return work(async <R = any>(sql: string, params: any[] = []) => {
+        const response = await transaction.query<R>(sql, params);
+        return { rows: response.rows, rowCount: response.rows.length || (response.affectedRows ?? 0) };
+      }, mode);
+    });
+  } finally {
+    queriesInFlight -= 1;
+    if (queriesInFlight === 0 && drainQueries) {
+      drainQueries();
+      drainQueries = undefined;
+    }
+  }
+}
+
 export async function closeDatabaseConnection(): Promise<void> {
   if (reconnectTimer) clearInterval(reconnectTimer);
   reconnectTimer = undefined;

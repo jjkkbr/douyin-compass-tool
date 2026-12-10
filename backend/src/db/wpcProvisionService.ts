@@ -268,10 +268,19 @@ export async function diagnoseWpcConnection(): Promise<WpcDiagnosisResult> {
   return result;
 }
 
-async function readLocalRows(table: string, columns: string[]): Promise<Record<string, any>[]> {
+const legacyUserColumns: Record<string, string> = {
+  is_active: `COALESCE(to_jsonb(team_users)->>'is_active', 'true')`,
+  token_version: `COALESCE(to_jsonb(team_users)->>'token_version', '1')`,
+};
+
+async function readLocalRows(table: string, columns: string[]): Promise<Record<string, string | null>[]> {
   try {
     // Round-trip dates, timestamps, numeric and JSONB through text without JS losing precision.
-    const select = columns.map((column) => column + '::text AS ' + column).join(', ');
+    const select = columns.map((column) => {
+      // Reconnect can sync from a local table which predates the account migration.
+      const fallback = table === 'team_users' ? legacyUserColumns[column] : undefined;
+      return (fallback ?? column + '::text') + ' AS ' + column;
+    }).join(', ');
     return (await queryLocalPglite<Record<string, string | null>>('SELECT ' + select + ' FROM ' + table + ' ORDER BY id ASC')).rows;
   } catch (error) {
     if ((error as { code?: string })?.code === '42P01') return [];
@@ -286,8 +295,19 @@ async function insertRows(query: DatabaseQuery, table: string, columns: string[]
   for (let offset = 0; offset < rows.length; offset += batchSize) {
     const parameters: any[] = [];
     const values = rows.slice(offset, offset + batchSize).map((row) => '(' + columns.map((column) => {
-      parameters.push(row[column]);
-      return '$' + parameters.length + (column === 'candidate_payload' ? '::jsonb' : '');
+      const value = row[column];
+      let cast = '';
+      if (column === 'is_active') {
+        parameters.push(Boolean(value === 'true' || value === 't'));
+        cast = '::boolean';
+      } else if (column === 'token_version') {
+        parameters.push(Number(value));
+        cast = '::integer';
+      } else {
+        parameters.push(value);
+        if (column === 'candidate_payload') cast = '::jsonb';
+      }
+      return '$' + parameters.length + cast;
     }).join(', ') + ')');
     const result = await query('INSERT INTO ' + table + ' (' + columns.join(', ') + ') VALUES '
       + values.join(', ') + ' ' + conflict, parameters);
@@ -315,7 +335,7 @@ async function syncMonitorTasks(query: DatabaseQuery): Promise<number> {
         row.time_range,
         Number(row.top_n),
         row.cron_expr,
-        row.is_enabled === true || row.is_enabled === 'true' || row.is_enabled === 't',
+        row.is_enabled === 'true' || row.is_enabled === 't',
         row.last_run_at,
         row.created_by,
         row.created_at,
@@ -327,8 +347,9 @@ async function syncMonitorTasks(query: DatabaseQuery): Promise<number> {
 }
 
 export async function syncLocalPgliteDataToActiveRemote(query: DatabaseQuery): Promise<MigrationCounts> {
-  const users = await insertRows(query, 'team_users', ['username', 'display_name', 'password_hash', 'role', 'created_at'],
-    'ON CONFLICT (username) DO NOTHING');
+  const users = await insertRows(query, 'team_users', [
+    'username', 'display_name', 'password_hash', 'role', 'is_active', 'token_version', 'created_at',
+  ], 'ON CONFLICT (username) DO NOTHING');
   const warehouseRules = await insertRows(query, 'warehouse_rules', ['origin_keyword', 'warehouse_name', 'priority', 'created_at'],
     'ON CONFLICT (origin_keyword) DO UPDATE SET warehouse_name = EXCLUDED.warehouse_name, priority = EXCLUDED.priority WHERE (warehouse_rules.warehouse_name, warehouse_rules.priority) IS DISTINCT FROM (EXCLUDED.warehouse_name, EXCLUDED.priority)');
   const products = await insertRows(query, 'products',
@@ -344,6 +365,16 @@ export async function syncLocalPgliteDataToActiveRemote(query: DatabaseQuery): P
     ['candidate_product_id', 'matched_product_id', 'similarity_score', 'candidate_payload', 'review_status', 'reviewed_by', 'reviewed_at', 'created_at'],
     'ON CONFLICT (candidate_product_id) DO NOTHING');
   const tasks = await syncMonitorTasks(query);
+  await insertRows(query, 'shop_origin_memory', ['shop_name', 'origin_city', 'source', 'updated_by', 'updated_at'],
+    `ON CONFLICT (shop_name) DO UPDATE SET origin_city = EXCLUDED.origin_city, source = EXCLUDED.source,
+       updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at
+     WHERE (shop_origin_memory.origin_city, shop_origin_memory.source, shop_origin_memory.updated_by, shop_origin_memory.updated_at)
+        IS DISTINCT FROM (EXCLUDED.origin_city, EXCLUDED.source, EXCLUDED.updated_by, EXCLUDED.updated_at)`);
+  await insertRows(query, 'app_settings', ['setting_key', 'setting_value', 'updated_by', 'updated_at'],
+    `ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value,
+       updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at
+     WHERE (app_settings.setting_value, app_settings.updated_by, app_settings.updated_at)
+        IS DISTINCT FROM (EXCLUDED.setting_value, EXCLUDED.updated_by, EXCLUDED.updated_at)`);
   return { users, warehouseRules, products, snapshots, reviews, tasks };
 }
 

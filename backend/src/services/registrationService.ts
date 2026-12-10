@@ -1,5 +1,4 @@
-import { config } from '../config.js';
-import { dbQuery } from '../db/database.js';
+import { dbQuery, withDatabaseTransaction, type DatabaseQuery } from '../db/database.js';
 import {
   enrichProductDetailFromStorePage,
   type CompassRankItem,
@@ -9,6 +8,8 @@ import {
   downloadAndSignImage,
 } from './imageDedupService.js';
 import { mapOriginToWarehouse } from './warehouseService.js';
+import { lookupShopOrigin, rememberShopOrigin } from './shopOriginService.js';
+import { getSimilarityThreshold } from './settingsService.js';
 
 export interface AnnotatedCompassItem extends CompassRankItem {
   dedupStatus: 'new' | 'registered' | 'pending_review' | 'ignored_duplicate';
@@ -149,6 +150,7 @@ export async function registerProductsBatch(
     review_status: string;
   }>('SELECT candidate_product_id, review_status FROM similar_review_queue');
   const knownReviewIds = new Set(reviewRows.rows.map((r) => r.candidate_product_id));
+  const similarityThreshold = await getSimilarityThreshold();
 
   for (const item of input.items) {
     // 1. 第一层：商品 ID 精确去重
@@ -170,7 +172,10 @@ export async function registerProductsBatch(
       item,
       input.sourceMode || 'live'
     );
-    const originCity = (enriched.originCity || item.originCity || '').trim();
+    const capturedOrigin = enriched.originCity.trim() || (item.originCity || '').trim();
+    const shopName = item.shopName || '';
+    if (capturedOrigin) await rememberShopOrigin(shopName, capturedOrigin, 'collector', input.operatorName);
+    const originCity = capturedOrigin || await lookupShopOrigin(shopName);
     const sales7dExact = enriched.sales7dExact ?? item.sales7dExact ?? null;
     const warehouse = await mapOriginToWarehouse(originCity);
 
@@ -202,7 +207,7 @@ export async function registerProductsBatch(
       }
     }
 
-    if (!input.forceInsertAll && bestScore >= config.similarityThreshold && bestMatchId) {
+    if (!input.forceInsertAll && bestScore >= similarityThreshold && bestMatchId) {
       const candidatePayload = {
         productId: item.productId,
         brandKeyword: input.brandKeyword,
@@ -305,33 +310,29 @@ export async function registerProductsBatch(
  * 买手处理「疑似同款待审列表」：
  * action = 'ignore' (确认同款，忽略不入库) | 'approve' (非同款，正式入库)
  */
-export async function resolveSimilarReviewItem(
+type ReviewAction = 'ignore' | 'approve';
+
+async function tryResolveSimilarReviewItem(
   reviewId: number,
-  action: 'ignore' | 'approve',
-  reviewerName: string
-): Promise<void> {
-  const res = await dbQuery<{
-    id: number;
-    candidate_product_id: string;
-    candidate_payload: any;
-    review_status: string;
-  }>('SELECT id, candidate_product_id, candidate_payload, review_status FROM similar_review_queue WHERE id = $1', [
-    reviewId,
-  ]);
-
-  if (res.rowCount === 0) {
-    throw new Error('待审记录不存在');
-  }
-
-  const record = res.rows[0];
-  const p =
-    typeof record.candidate_payload === 'string'
-      ? JSON.parse(record.candidate_payload)
-      : record.candidate_payload;
+  action: ReviewAction,
+  reviewerName: string,
+  query: DatabaseQuery,
+): Promise<boolean> {
+  const result = await query<{ candidate_product_id: string; candidate_payload: any }>(
+    `UPDATE similar_review_queue SET review_status = $1, reviewed_by = $2, reviewed_at = NOW()
+     WHERE id = $3 AND review_status = 'pending' RETURNING candidate_product_id, candidate_payload`,
+    [action === 'approve' ? 'approved' : 'ignored', reviewerName, reviewId],
+  );
+  const record = result.rows[0];
+  if (!record) return false;
 
   if (action === 'approve') {
-    const warehouse = p.warehouse || (await mapOriginToWarehouse(p.originCity || ''));
-    await dbQuery(
+    const p = typeof record.candidate_payload === 'string'
+      ? JSON.parse(record.candidate_payload) : record.candidate_payload;
+    const shopName = p.shopName || '';
+    const originCity = (p.originCity || '').trim() || await lookupShopOrigin(shopName, query);
+    const warehouse = (p.warehouse || '').trim() || await mapOriginToWarehouse(originCity, query);
+    await query(
       `INSERT INTO products (
         product_id, register_date, brand_keyword, category_path, rank_type,
         title, image_url, image_local_path, image_phash, image_color_sig,
@@ -344,7 +345,7 @@ export async function resolveSimilarReviewItem(
         $15, $16, $17, $18, '待挑选', $19
       ) ON CONFLICT (product_id) DO NOTHING`,
       [
-        p.productId,
+        record.candidate_product_id,
         p.brandKeyword || '',
         p.categoryPath || '',
         p.rankType || '总榜',
@@ -354,23 +355,35 @@ export async function resolveSimilarReviewItem(
         p.imagePhash || '',
         p.imageColorSig || '',
         p.productUrl || '',
-        p.shopName || '',
+        shopName,
         p.priceText || '',
         p.sales7dExact ?? null,
         p.salesRangeText || '',
         p.gmvRangeText || '',
-        p.originCity || '',
+        originCity,
         warehouse,
         reviewerName,
         reviewerName,
       ]
     );
+    if (originCity) await rememberShopOrigin(shopName, originCity, 'review', reviewerName, query);
   }
 
-  await dbQuery(
-    `UPDATE similar_review_queue
-     SET review_status = $1, reviewed_by = $2, reviewed_at = NOW()
-     WHERE id = $3`,
-    [action === 'approve' ? 'approved' : 'ignored', reviewerName, reviewId]
-  );
+  return true;
+}
+
+export async function resolveSimilarReviewItem(reviewId: number, action: ReviewAction, reviewerName: string): Promise<void> {
+  const processed = await withDatabaseTransaction((query) => tryResolveSimilarReviewItem(reviewId, action, reviewerName, query));
+  if (!processed) throw new Error('待审记录不存在或已处理');
+}
+
+export async function resolveSimilarReviewBatch(ids: number[], action: ReviewAction, reviewerName: string) {
+  const uniqueIds = [...new Set(ids)].filter((id) => Number.isInteger(id) && id > 0 && id <= 2147483647);
+  let processedCount = 0;
+  for (const id of uniqueIds) {
+    if (await withDatabaseTransaction((query) => tryResolveSimilarReviewItem(id, action, reviewerName, query))) {
+      processedCount++;
+    }
+  }
+  return { processedCount, skippedCount: uniqueIds.length - processedCount, action };
 }

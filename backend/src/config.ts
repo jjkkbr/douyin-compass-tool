@@ -12,6 +12,7 @@ const rootDataDir = path.resolve(process.env.APP_DATA_DIR || path.resolve(__dirn
 const imagesDir = path.join(rootDataDir, 'images');
 const browserProfileDir = path.join(rootDataDir, 'browser-profile');
 const pgliteDir = path.join(rootDataDir, 'pglite');
+const backupRetention = Number(process.env.BACKUP_RETENTION_COUNT || 14);
 
 for (const dir of [rootDataDir, imagesDir, browserProfileDir, pgliteDir]) {
   fs.mkdirSync(dir, { recursive: true });
@@ -52,5 +53,13 @@ export const config = {
     imagesDir,
     browserProfileDir,
     pgliteDir,
+  },
+  backup: {
+    enabled: process.env.BACKUP_ENABLED !== 'false',
+    cronExpression: process.env.BACKUP_CRON || '30 3 * * *',
+    retentionCount: Number.isFinite(backupRetention) ? Math.max(1, Math.floor(backupRetention)) : 14,
+    localDir: path.resolve(rootDataDir, 'backups'),
+    remoteDir: process.env.WPC_BACKUP_DIR || '/root/backups/douyin-compass-tool',
+    uploadToWpc: process.env.BACKUP_UPLOAD_WPC !== 'false',
   },
 };

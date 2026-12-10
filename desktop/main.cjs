@@ -65,6 +65,7 @@ async function openDesktop() {
   const origin = `http://127.0.0.1:${port}`;
   window = new BrowserWindow({
     title: '罗盘选品工具', width: 1440, height: 960, minWidth: 900, minHeight: 640, show: false,
+    icon: path.join(__dirname, 'assets', 'app-icon-a-rhythm.png'),
     webPreferences: { partition: 'compass-desktop', sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: false },
   });
   const contents = window.webContents;
@@ -89,7 +90,7 @@ async function openDesktop() {
   });
   window.once('ready-to-show', () => window?.show());
   window.once('closed', () => { window = undefined; });
-  await window.loadURL(origin);
+  await window.loadURL(`${origin}/luopan/`);
 }
 
 function showStartupError(error) {
